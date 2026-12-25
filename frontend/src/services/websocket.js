@@ -50,6 +50,12 @@ export function createSTTWebSocket({ url = DEFAULT_WS_URL, onEvent, onOpen, onCl
       }
     },
 
+    sendClearHistory() {
+      if (socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ event: 'clear_history' }));
+      }
+    },
+
     close() {
       intentionallyClosed = true;
       if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {

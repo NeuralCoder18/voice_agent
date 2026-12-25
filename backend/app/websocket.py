@@ -9,6 +9,7 @@ import logging
 from fastapi import WebSocket, WebSocketDisconnect
 from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
 
+from app.llm import stream_llm_response
 from app.stt import SarvamConfig, SarvamRealtimeClient
 
 logger = logging.getLogger(__name__)
@@ -78,7 +79,51 @@ async def handle_stt_websocket(client_ws: WebSocket) -> None:
         },
     )
 
+    history: list[dict[str, str]] = []
+    llm_task: asyncio.Task | None = None
+    last_final_key: tuple | None = None
+    turn_counter = 0
+
+    async def cancel_llm_task() -> None:
+        nonlocal llm_task
+        if llm_task is not None and not llm_task.done():
+            llm_task.cancel()
+            await asyncio.gather(llm_task, return_exceptions=True)
+        llm_task = None
+
+    async def run_llm_turn(turn_id: int, messages_snapshot: list[dict[str, str]]) -> None:
+        """Stream one assistant response turn over the existing WebSocket."""
+        await _safe_send_json(client_ws, {"type": "assistant.start", "id": turn_id})
+        chunks: list[str] = []
+        try:
+            async for chunk in stream_llm_response(messages_snapshot):
+                chunks.append(chunk)
+                await _safe_send_json(
+                    client_ws,
+                    {"type": "assistant.chunk", "id": turn_id, "text": chunk},
+                )
+            full_text = "".join(chunks).strip()
+            if full_text:
+                history.append({"role": "assistant", "content": full_text})
+            await _safe_send_json(
+                client_ws,
+                {"type": "assistant.final", "id": turn_id, "text": full_text},
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("LLM generation error on turn %s: %s", turn_id, exc)
+            await _safe_send_json(
+                client_ws,
+                {
+                    "type": "assistant.error",
+                    "id": turn_id,
+                    "message": str(exc) or "Failed to generate assistant response.",
+                },
+            )
+
     async def forward_client_to_sarvam() -> None:
+        nonlocal last_final_key
         while True:
             message = await client_ws.receive()
             if message.get("type") == "websocket.disconnect":
@@ -95,16 +140,37 @@ async def handle_stt_websocket(client_ws: WebSocket) -> None:
                     control = json.loads(text_data)
                 except json.JSONDecodeError:
                     continue
-                if isinstance(control, dict) and control.get("event") == "flush":
+                if not isinstance(control, dict):
+                    continue
+                if control.get("event") == "flush":
                     await sarvam.send_flush()
+                elif control.get("event") == "clear_history":
+                    await cancel_llm_task()
+                    history.clear()
+                    last_final_key = None
 
     async def forward_sarvam_to_client() -> None:
+        nonlocal llm_task, last_final_key, turn_counter
         async for event in sarvam.receive_events():
             if event["type"] == "ignored":
                 continue
             await _safe_send_json(client_ws, event)
             if event["type"] == "error" and event.get("is_fatal"):
                 break
+
+            if event["type"] == "transcript.final":
+                text = (event.get("text") or "").strip()
+                if not text:
+                    continue
+                final_key = (text, event.get("start_s"), event.get("end_s"))
+                if final_key == last_final_key:
+                    continue
+                last_final_key = final_key
+
+                await cancel_llm_task()
+                history.append({"role": "user", "content": text})
+                turn_counter += 1
+                llm_task = asyncio.create_task(run_llm_turn(turn_counter, list(history)))
 
     client_task = asyncio.create_task(forward_client_to_sarvam())
     sarvam_task = asyncio.create_task(forward_sarvam_to_client())
@@ -145,6 +211,7 @@ async def handle_stt_websocket(client_ws: WebSocket) -> None:
                     },
                 )
     finally:
+        await cancel_llm_task()
         await sarvam.close()
         try:
             await client_ws.close()

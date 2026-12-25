@@ -32,7 +32,7 @@ function App() {
   const [connectionState, setConnectionState] = useState('disconnected'); // disconnected | connecting | connected | error
   const [errorMessage, setErrorMessage] = useState('');
   const [micInfo, setMicInfo] = useState(null);
-  const [finalSegments, setFinalSegments] = useState([]);
+  const [messages, setMessages] = useState([]);
   const [partialText, setPartialText] = useState('');
 
   const mediaStreamRef = useRef(null);
@@ -40,7 +40,7 @@ function App() {
   const sourceNodeRef = useRef(null);
   const workletNodeRef = useRef(null);
   const wsClientRef = useRef(null);
-  const nextSegmentIdRef = useRef(1);
+  const nextMessageIdRef = useRef(1);
 
   const cleanupAudioAndSocket = useCallback((sendFlush = false) => {
     const worklet = workletNodeRef.current;
@@ -191,10 +191,54 @@ function App() {
           if (event.type === 'transcript.final') {
             const text = (event.text || '').trim();
             if (text) {
-              const id = nextSegmentIdRef.current++;
-              setFinalSegments((prev) => [...prev, { id, text }]);
+              const id = `user-${nextMessageIdRef.current++}`;
+              setMessages((prev) => [...prev, { id, role: 'user', text, status: 'done' }]);
             }
             setPartialText('');
+            return;
+          }
+          if (event.type === 'assistant.start') {
+            const id = `assistant-${event.id}`;
+            setMessages((prev) => {
+              if (prev.some((msg) => msg.id === id)) {
+                return prev;
+              }
+              return [...prev, { id, role: 'assistant', text: '', status: 'streaming' }];
+            });
+            return;
+          }
+          if (event.type === 'assistant.chunk') {
+            const id = `assistant-${event.id}`;
+            const chunk = event.text || '';
+            setMessages((prev) =>
+              prev.map((msg) =>
+                msg.id === id ? { ...msg, text: msg.text + chunk, status: 'streaming' } : msg
+              )
+            );
+            return;
+          }
+          if (event.type === 'assistant.final') {
+            const id = `assistant-${event.id}`;
+            setMessages((prev) =>
+              prev.map((msg) =>
+                msg.id === id
+                  ? { ...msg, text: event.text ?? msg.text, status: 'done' }
+                  : msg
+              )
+            );
+            return;
+          }
+          if (event.type === 'assistant.error') {
+            const id = `assistant-${event.id}`;
+            const message = event.message || 'Failed to generate assistant response.';
+            setMessages((prev) => {
+              if (prev.some((msg) => msg.id === id)) {
+                return prev.map((msg) =>
+                  msg.id === id ? { ...msg, text: message, status: 'error' } : msg
+                );
+              }
+              return [...prev, { id, role: 'assistant', text: message, status: 'error' }];
+            });
             return;
           }
           if (event.type === 'error') {
@@ -244,8 +288,11 @@ function App() {
   }, [cleanupAudioAndSocket]);
 
   const handleClearTranscript = useCallback(() => {
-    setFinalSegments([]);
+    setMessages([]);
     setPartialText('');
+    if (wsClientRef.current) {
+      wsClientRef.current.sendClearHistory();
+    }
   }, []);
 
   useEffect(() => {
@@ -299,7 +346,7 @@ function App() {
       />
 
       <Transcript
-        finalSegments={finalSegments}
+        messages={messages}
         partialText={partialText}
         onClear={handleClearTranscript}
       />

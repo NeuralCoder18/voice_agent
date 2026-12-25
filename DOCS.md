@@ -10,7 +10,6 @@ Browser Mic (getUserMedia, Float32 @ 48 kHz)
   → FastAPI Backend (/ws/stt)
   → Sarvam AI Realtime STT (wss://api.sarvam.ai/speech-to-text-realtime/ws, saaras:v4)
   → JSON transcript events (transcript.partial, transcript.final, error)
-  → React Transcript UI
 ```
 
 ### Sarvam API Contract
@@ -20,32 +19,55 @@ Browser Mic (getUserMedia, Float32 @ 48 kHz)
 - **Audio format:** Mono, 16,000 Hz, 16-bit signed little-endian PCM (`linear16`), 100 ms chunks (1,600 samples = 3,200 bytes)
 - **Events handled:** `session.begin`, `transcript.partial`, `transcript.final`, `error`
 
-### Key File Responsibilities
+---
+
+## Phase 2: Streaming LLM Integration (Gemini)
+
+### Pipeline Extension
+```text
+Sarvam transcript.final (unique check)
+  ├──► Browser immediately renders "You" block
+  └──► Non-blocking asyncio.Task in backend/app/websocket.py
+         → app/llm.py (provider-independent interface)
+         → app/providers/gemini.py (google-genai async streaming)
+         → WebSocket events: assistant.start → assistant.chunk* → assistant.final | assistant.error
+         → React appends chunks into one "Assistant" block
+```
+
+### Gemini Configuration (`backend/.env`)
+- `GEMINI_API_KEY` *(required)* — kept backend-only
+- `GEMINI_MODEL` *(required, never hardcoded)* — e.g., `gemini-3.5-flash-lite`
+
+### Key Behaviors
+- **Only finalized transcripts** trigger LLM generation (`transcript.partial` never calls the LLM).
+- **Duplicate prevention:** Consecutive identical `(text, start_s, end_s)` final events are ignored.
+- **In-memory session history:** Per-WebSocket `history` list gives multi-turn context without a database.
+- **Non-blocking & cancellable:** Running LLM tasks are cancelled on a new user turn, **Clear** (`clear_history`), or disconnect.
+- **Provider swappability:** Add/swap providers (e.g., Ollama/Qwen) inside `backend/app/providers/` and wire them in `backend/app/llm.py`.
+
+---
+
+## Key File Responsibilities
 | File | Responsibility |
 | :--- | :--- |
 | `frontend/public/audio-processor.js` | Dedicated audio-thread downmixing, resampling, Float32 → Int16 PCM conversion |
-| `frontend/src/services/websocket.js` | Browser WebSocket client (binary audio out, JSON events in) |
+| `frontend/src/services/websocket.js` | Browser WebSocket client (binary audio out, JSON events & `clear_history` in/out) |
 | `frontend/src/components/Microphone.jsx` | Mic start/stop button and live device metadata |
-| `frontend/src/components/Transcript.jsx` | Partial (in-progress) vs. finalized transcript display + Clear |
-| `frontend/src/App.jsx` | Orchestrates mic, `AudioContext`, worklet, WebSocket, errors, cleanup |
+| `frontend/src/components/Transcript.jsx` | User ("You") and Assistant conversation blocks + live partial line |
+| `frontend/src/App.jsx` | Orchestrates mic, `AudioContext`, worklet, WebSocket, messages, errors, cleanup |
 | `backend/app/main.py` | FastAPI app setup, CORS, `/health`, `/ws/stt` route |
-| `backend/app/websocket.py` | Client ↔ Sarvam bidirectional forwarding & lifecycle cleanup |
+| `backend/app/websocket.py` | Client ↔ Sarvam forwarding, LLM task spawning, dedupe, session history |
 | `backend/app/stt.py` | Sarvam config, URL builder, TLS WebSocket client, event parser |
-| `backend/tests/test_stt.py` | Unit & WebSocket lifecycle tests (9 tests) |
+| `backend/app/llm.py` | Provider-independent LLM interface & default system prompt |
+| `backend/app/providers/gemini.py` | Gemini streaming implementation via `google-genai` |
+| `backend/tests/test_stt.py` | STT event parsing & WebSocket tests (9 tests) |
+| `backend/tests/test_llm.py` | Gemini config, streaming, dedupe, history & error tests (5 tests) |
 
-### Engineering Decisions
-- **Backend proxy:** Keeps `SARVAM_API_KEY` off the browser.
-- **AudioWorklet:** Runs off the main UI thread so React renders never cause audio glitches.
-- **Binary WebSocket frames:** Avoids ~33% base64 size overhead every 100 ms.
-- **No speaker output:** `sourceNode.connect(workletNode)` only — prevents microphone echo/feedback.
-- **Partial vs. final separation:** Replaces the active partial line and appends final utterances once to avoid duplicates.
-- **Zero-copy buffer transfer:** `postMessage(chunk.buffer, [chunk.buffer])` transfers ownership without copying.
-
-### Troubleshooting Notes
-- **`SSL: CERTIFICATE_VERIFY_FAILED` on macOS Python 3.14:** Fixed securely in `backend/app/stt.py` using `ssl.create_default_context(cafile=certifi.where())` instead of disabling TLS verification.
+## Troubleshooting Notes
+- **`SSL: CERTIFICATE_VERIFY_FAILED` on macOS Python 3.14:** Fixed in `backend/app/stt.py` using `ssl.create_default_context(cafile=certifi.where())`.
 - **`ModuleNotFoundError: No module named 'app'` in pytest:** Run `python -m pytest -v` from `backend/`.
+- **Gemini model errors / timeouts:** Switch `GEMINI_MODEL` in `backend/.env` without editing code (tested working: `gemini-3.5-flash-lite`).
 - **Backend `.env` loading:** Start uvicorn with `--env-file backend/.env` (or from inside `backend/`).
 
-### Next Phases (Not Yet Built)
-- **Phase 2:** LLM response generation (e-commerce customer support logic)
+## Next Phase (Not Yet Built)
 - **Phase 3:** Text-to-Speech (TTS) audio streaming back to the browser
