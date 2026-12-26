@@ -56,6 +56,18 @@ export function createSTTWebSocket({ url = DEFAULT_WS_URL, onEvent, onOpen, onCl
       }
     },
 
+    sendInterrupt() {
+      if (socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ event: 'interrupt' }));
+      }
+    },
+
+    sendVoiceEnabled(enabled) {
+      if (socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ event: 'set_voice_enabled', enabled: Boolean(enabled) }));
+      }
+    },
+
     close() {
       intentionallyClosed = true;
       if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {

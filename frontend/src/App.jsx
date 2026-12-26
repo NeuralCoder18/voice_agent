@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Microphone from './components/Microphone.jsx';
 import Transcript from './components/Transcript.jsx';
+import { createAudioPlayer } from './services/audioPlayer.js';
 import { createSTTWebSocket } from './services/websocket.js';
 
 const TARGET_SAMPLE_RATE = 16000;
@@ -34,15 +35,41 @@ function App() {
   const [micInfo, setMicInfo] = useState(null);
   const [messages, setMessages] = useState([]);
   const [partialText, setPartialText] = useState('');
+  const [voiceEnabled, setVoiceEnabled] = useState(true);
+  const [isMuted, setIsMuted] = useState(false);
+  const [audioPlayback, setAudioPlayback] = useState({ state: 'idle', turnId: null });
 
   const mediaStreamRef = useRef(null);
   const audioContextRef = useRef(null);
   const sourceNodeRef = useRef(null);
   const workletNodeRef = useRef(null);
   const wsClientRef = useRef(null);
+  const audioPlayerRef = useRef(null);
+  const activeAssistantTurnIdRef = useRef(null);
+  const voiceEnabledRef = useRef(true);
   const nextMessageIdRef = useRef(1);
 
+  useEffect(() => {
+    voiceEnabledRef.current = voiceEnabled;
+  }, [voiceEnabled]);
+
+  useEffect(() => {
+    const player = createAudioPlayer({
+      onStateChange: (nextState) => {
+        setAudioPlayback(nextState);
+      },
+    });
+    audioPlayerRef.current = player;
+    return () => {
+      player.stop();
+      audioPlayerRef.current = null;
+    };
+  }, []);
+
   const cleanupAudioAndSocket = useCallback((sendFlush = false) => {
+    audioPlayerRef.current?.stop();
+    activeAssistantTurnIdRef.current = null;
+
     const worklet = workletNodeRef.current;
     if (worklet) {
       if (sendFlush) {
@@ -119,7 +146,6 @@ function App() {
       return;
     }
 
-    // Ensure no lingering resources exist before starting a new session.
     cleanupAudioAndSocket(false);
     setStatus('requesting');
 
@@ -173,7 +199,7 @@ function App() {
       const wsClient = createSTTWebSocket({
         url: WS_URL,
         onOpen: () => {
-          // Wait for backend "status: connected" confirming Sarvam handshake succeeded.
+          wsClient.sendVoiceEnabled(voiceEnabledRef.current);
         },
         onEvent: (event) => {
           if (event.type === 'status' && event.state === 'connected') {
@@ -198,16 +224,34 @@ function App() {
             return;
           }
           if (event.type === 'assistant.start') {
-            const id = `assistant-${event.id}`;
+            const turnId = event.id;
+            activeAssistantTurnIdRef.current = turnId;
+            const id = `assistant-${turnId}`;
             setMessages((prev) => {
-              if (prev.some((msg) => msg.id === id)) {
-                return prev;
+              const updated = prev.map((msg) =>
+                msg.role === 'assistant' && msg.status === 'streaming'
+                  ? { ...msg, status: 'cancelled' }
+                  : msg
+              );
+              if (updated.some((msg) => msg.id === id)) {
+                return updated;
               }
-              return [...prev, { id, role: 'assistant', text: '', status: 'streaming' }];
+              return [
+                ...updated,
+                { id, turnId, role: 'assistant', text: '', status: 'streaming', audioError: '' },
+              ];
             });
+            if (event.voice_enabled) {
+              audioPlayerRef.current?.startTurn(turnId);
+            } else {
+              audioPlayerRef.current?.stop();
+            }
             return;
           }
           if (event.type === 'assistant.chunk') {
+            if (event.id !== activeAssistantTurnIdRef.current) {
+              return;
+            }
             const id = `assistant-${event.id}`;
             const chunk = event.text || '';
             setMessages((prev) =>
@@ -218,17 +262,39 @@ function App() {
             return;
           }
           if (event.type === 'assistant.final') {
+            if (event.id !== activeAssistantTurnIdRef.current) {
+              return;
+            }
             const id = `assistant-${event.id}`;
             setMessages((prev) =>
               prev.map((msg) =>
-                msg.id === id
-                  ? { ...msg, text: event.text ?? msg.text, status: 'done' }
+                msg.id === id ? { ...msg, text: event.text ?? msg.text, status: 'done' } : msg
+              )
+            );
+            return;
+          }
+          if (event.type === 'assistant.cancelled') {
+            if (event.id === activeAssistantTurnIdRef.current) {
+              activeAssistantTurnIdRef.current = null;
+            }
+            if (audioPlayerRef.current?.isActiveFor(event.id)) {
+              audioPlayerRef.current.stop();
+            }
+            const id = `assistant-${event.id}`;
+            setMessages((prev) =>
+              prev.map((msg) =>
+                msg.id === id && msg.status !== 'done'
+                  ? { ...msg, status: 'cancelled' }
                   : msg
               )
             );
             return;
           }
           if (event.type === 'assistant.error') {
+            if (event.id !== activeAssistantTurnIdRef.current) {
+              return;
+            }
+            audioPlayerRef.current?.stop();
             const id = `assistant-${event.id}`;
             const message = event.message || 'Failed to generate assistant response.';
             setMessages((prev) => {
@@ -237,8 +303,60 @@ function App() {
                   msg.id === id ? { ...msg, text: message, status: 'error' } : msg
                 );
               }
-              return [...prev, { id, role: 'assistant', text: message, status: 'error' }];
+              return [
+                ...prev,
+                { id, turnId: event.id, role: 'assistant', text: message, status: 'error' },
+              ];
             });
+            return;
+          }
+          if (event.type === 'assistant.audio.start') {
+            if (event.id !== activeAssistantTurnIdRef.current) {
+              return;
+            }
+            if (!audioPlayerRef.current?.isActiveFor(event.id)) {
+              audioPlayerRef.current?.startTurn(event.id);
+            }
+            return;
+          }
+          if (event.type === 'assistant.audio.chunk') {
+            if (event.id !== activeAssistantTurnIdRef.current) {
+              return;
+            }
+            audioPlayerRef.current?.addChunk({
+              turnId: event.id,
+              segment: event.segment,
+              audio: event.audio,
+            });
+            return;
+          }
+          if (event.type === 'assistant.audio.segment_end') {
+            if (event.id !== activeAssistantTurnIdRef.current) {
+              return;
+            }
+            audioPlayerRef.current?.endSegment({
+              turnId: event.id,
+              segment: event.segment,
+            });
+            return;
+          }
+          if (event.type === 'assistant.audio.final') {
+            if (event.id !== activeAssistantTurnIdRef.current) {
+              return;
+            }
+            audioPlayerRef.current?.finishTurn(event.id);
+            return;
+          }
+          if (event.type === 'assistant.audio.error') {
+            if (event.id !== activeAssistantTurnIdRef.current) {
+              return;
+            }
+            audioPlayerRef.current?.stop();
+            const id = `assistant-${event.id}`;
+            const audioError = event.message || 'Speech synthesis failed.';
+            setMessages((prev) =>
+              prev.map((msg) => (msg.id === id ? { ...msg, audioError } : msg))
+            );
             return;
           }
           if (event.type === 'error') {
@@ -287,12 +405,48 @@ function App() {
     }
   }, [cleanupAudioAndSocket]);
 
+  const handleToggleVoice = useCallback(() => {
+    setVoiceEnabled((prev) => {
+      const next = !prev;
+      voiceEnabledRef.current = next;
+      if (!next) {
+        audioPlayerRef.current?.stop();
+      }
+      wsClientRef.current?.sendVoiceEnabled(next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleMute = useCallback(() => {
+    setIsMuted((prev) => {
+      const next = !prev;
+      audioPlayerRef.current?.setMuted(next);
+      return next;
+    });
+  }, []);
+
+  const handleInterrupt = useCallback(() => {
+    audioPlayerRef.current?.stop();
+    wsClientRef.current?.sendInterrupt();
+    const activeId = activeAssistantTurnIdRef.current;
+    activeAssistantTurnIdRef.current = null;
+    if (activeId !== null) {
+      setMessages((prev) =>
+        prev.map((msg) =>
+          msg.id === `assistant-${activeId}` && msg.status !== 'done'
+            ? { ...msg, status: 'cancelled' }
+            : msg
+        )
+      );
+    }
+  }, []);
+
   const handleClearTranscript = useCallback(() => {
+    audioPlayerRef.current?.stop();
+    activeAssistantTurnIdRef.current = null;
     setMessages([]);
     setPartialText('');
-    if (wsClientRef.current) {
-      wsClientRef.current.sendClearHistory();
-    }
+    wsClientRef.current?.sendClearHistory();
   }, []);
 
   useEffect(() => {
@@ -303,6 +457,9 @@ function App() {
 
   const isRecording = status === 'recording';
   const isStarting = status === 'requesting';
+  const isAssistantActive =
+    messages.some((msg) => msg.role === 'assistant' && msg.status === 'streaming') ||
+    audioPlayback.state !== 'idle';
 
   const connectionLabel = {
     disconnected: 'STT: Offline',
@@ -315,8 +472,8 @@ function App() {
     <main className="app-shell">
       <header className="app-header">
         <div>
-          <p className="eyebrow">AI E-commerce Voice Agent • Phase 1</p>
-          <h1>Real-Time Speech-to-Text</h1>
+          <p className="eyebrow">AI Voice Agent</p>
+          <h1>Real-Time Voice Assistant</h1>
         </div>
 
         <div className="status-group">
@@ -348,6 +505,13 @@ function App() {
       <Transcript
         messages={messages}
         partialText={partialText}
+        voiceEnabled={voiceEnabled}
+        isMuted={isMuted}
+        isAssistantActive={isAssistantActive}
+        audioPlayback={audioPlayback}
+        onToggleVoice={handleToggleVoice}
+        onToggleMute={handleToggleMute}
+        onInterrupt={handleInterrupt}
         onClear={handleClearTranscript}
       />
     </main>

@@ -52,7 +52,7 @@ async def stream_response(
     messages: list[dict[str, str]],
     system_prompt: str | None = None,
 ) -> AsyncIterator[str]:
-    """Stream text chunks from Gemini for the given conversation history."""
+    """Stream text chunks from Gemini and close the underlying stream on exit."""
     config = GeminiConfig.from_env()
     client = genai.Client(api_key=config.api_key)
 
@@ -67,7 +67,12 @@ async def stream_response(
         config=generate_config,
     )
 
-    async for chunk in stream:
-        text = getattr(chunk, "text", None)
-        if text:
-            yield text
+    try:
+        async for chunk in stream:
+            text = getattr(chunk, "text", None)
+            if text:
+                yield text
+    finally:
+        aclose = getattr(stream, "aclose", None)
+        if callable(aclose):
+            await aclose()

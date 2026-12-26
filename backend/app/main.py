@@ -1,4 +1,4 @@
-"""FastAPI application entry point for the E-commerce Voice Agent STT backend."""
+"""FastAPI application entry point for the AI Voice Agent backend."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 
-app = FastAPI(title="E-commerce Voice Agent — STT Backend", version="0.1.0")
+app = FastAPI(title="AI Voice Agent Backend", version="0.1.0")
 
 frontend_origin = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173").strip()
 app.add_middleware(
