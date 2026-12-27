@@ -156,6 +156,92 @@ def test_sentence_buffer_splits_multiple_sentences_in_one_chunk():
     assert buf.flush() == "Trailing"
 
 
+def test_sentence_buffer_eager_first_chunk_emits_before_sentence_ends():
+    buf = SentenceBuffer(min_chars=12, eager_first_chunk=True, first_chunk_min_chars=12, first_chunk_min_words=4)
+    # First phrase emitted on comma before any period arrives
+    assert buf.push("Sure thing, ") == []
+    assert buf.push("I can help, ") == ["Sure thing, I can help,"]
+    # Subsequent segments wait for full sentence boundaries again
+    assert buf.push("and check your order, ") == []
+    assert buf.push("right away. ") == ["and check your order, right away."]
+    assert buf.flush() is None
+
+
+def test_sentence_buffer_eager_first_chunk_emits_after_complete_words():
+    buf = SentenceBuffer(min_chars=12, eager_first_chunk=True, first_chunk_min_chars=12, first_chunk_min_words=4)
+    assert buf.push("Your order is ") == []
+    # 4th complete word followed by whitespace triggers immediate TTS emission
+    assert buf.push("packed ") == ["Your order is packed"]
+    assert buf.push("and ships tomorrow. ") == ["and ships tomorrow."]
+    assert buf.flush() is None
+
+
+def test_websocket_tts_starts_before_llm_finishes_and_emits_metrics(monkeypatch):
+    """Verify real-time LLM-to-TTS overlap: first TTS segment starts while LLM is still generating."""
+    import asyncio
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    monkeypatch.setenv("SARVAM_API_KEY", "test-key")
+    timeline: list[str] = []
+
+    async def fake_events():
+        yield {
+            "type": "transcript.final",
+            "text": "Where is my order?",
+            "language_code": "en-IN",
+            "start_s": 0.0,
+            "end_s": 1.0,
+        }
+        await asyncio.sleep(0.25)
+
+    async def fake_llm(messages):
+        timeline.append("llm_part1")
+        yield "Your order is packed, "
+        await asyncio.sleep(0.12)
+        timeline.append("llm_part2")
+        yield "and it arrives tomorrow."
+
+    async def fake_tts(text):
+        timeline.append(f"tts_start:{text}")
+        yield b"chunk-1"
+        await asyncio.sleep(0.01)
+        yield b"chunk-2"
+
+    mock_sarvam = AsyncMock()
+    mock_sarvam.connect = AsyncMock()
+    mock_sarvam.close = AsyncMock()
+    mock_sarvam.receive_events = fake_events
+
+    received = []
+    with (
+        patch("app.websocket.SarvamRealtimeClient", return_value=mock_sarvam),
+        patch("app.websocket.stream_llm_response", side_effect=fake_llm),
+        patch("app.websocket.stream_tts_audio", side_effect=fake_tts),
+    ):
+        with TestClient(app).websocket_connect("/ws/stt") as ws:
+            while True:
+                try:
+                    received.append(ws.receive_json())
+                except Exception:
+                    break
+
+    # First TTS call must start BEFORE llm_part2 is even yielded!
+    first_tts_idx = next(i for i, e in enumerate(timeline) if e.startswith("tts_start:"))
+    llm_part2_idx = timeline.index("llm_part2")
+    assert first_tts_idx < llm_part2_idx
+
+    metrics = [e for e in received if e["type"] == "assistant.metrics"]
+    assert len(metrics) == 1
+    m = metrics[0]
+    assert m["llm_ttft_ms"] is not None
+    assert m["first_segment_ms"] is not None
+    assert m["tts_first_audio_ms"] is not None
+    assert m["ttfa_ms"] is not None
+    assert m["total_ms"] >= m["ttfa_ms"]
+    assert m["tts_chars"] > 0
+
+
 @pytest.mark.anyio
 async def test_elevenlabs_stream_speech_yields_progressive_chunks(monkeypatch):
     _set_valid_env(monkeypatch)

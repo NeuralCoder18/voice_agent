@@ -68,6 +68,18 @@ export function createSTTWebSocket({ url = DEFAULT_WS_URL, onEvent, onOpen, onCl
       }
     },
 
+    sendStartGreeting() {
+      if (socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ event: 'start_greeting' }));
+      }
+    },
+
+    sendPlaybackStarted(turnId) {
+      if (socket.readyState === WebSocket.OPEN && turnId !== null && turnId !== undefined) {
+        socket.send(JSON.stringify({ event: 'playback_started', turn_id: turnId }));
+      }
+    },
+
     close() {
       intentionallyClosed = true;
       if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {

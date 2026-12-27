@@ -22,19 +22,59 @@ from app.providers import elevenlabs
 
 # Matches sentence-ending punctuation followed by whitespace (or newline).
 _SENTENCE_BOUNDARY_RE = re.compile(r"([.!?]+|\n)\s+")
+# Matches natural early clause breaks (comma, semicolon, colon, dash) followed by whitespace.
+_EARLY_CLAUSE_BOUNDARY_RE = re.compile(r"([.!?,;:\-—]+|\n)\s+")
 _MIN_SENTENCE_CHARS = 12
+_FIRST_CHUNK_MIN_CHARS = 12
+_FIRST_CHUNK_MIN_WORDS = 4
 
 
 class SentenceBuffer:
-    """Collects streamed LLM tokens and emits complete sentences for TTS.
+    """Collects streamed LLM tokens and emits speech segments for TTS.
 
-    Prevents sending tiny individual tokens (poor prosody, excessive API calls)
-    while still starting speech well before the full LLM response finishes.
+    When `eager_first_chunk=True`, the very first segment is flushed early on a
+    clause boundary (e.g., comma) or after a few complete words so TTS begins
+    speaking right as the LLM starts generating, while subsequent segments wait
+    for full sentence boundaries for natural prosody.
     """
 
-    def __init__(self, min_chars: int = _MIN_SENTENCE_CHARS) -> None:
+    def __init__(
+        self,
+        min_chars: int = _MIN_SENTENCE_CHARS,
+        *,
+        eager_first_chunk: bool = False,
+        first_chunk_min_chars: int = _FIRST_CHUNK_MIN_CHARS,
+        first_chunk_min_words: int = _FIRST_CHUNK_MIN_WORDS,
+    ) -> None:
         self._buffer = ""
         self._min_chars = min_chars
+        self._eager_first_chunk = eager_first_chunk
+        self._first_chunk_min_chars = first_chunk_min_chars
+        self._first_chunk_min_words = first_chunk_min_words
+        self._emitted_first = False
+
+    def _try_pop_eager_first(self) -> str | None:
+        # 1. Prefer a natural early punctuation/clause break first.
+        match = _EARLY_CLAUSE_BOUNDARY_RE.search(self._buffer)
+        if match:
+            candidate = self._buffer[: match.end()].strip()
+            if len(candidate) >= self._first_chunk_min_chars:
+                self._buffer = self._buffer[match.end() :]
+                self._emitted_first = True
+                return candidate
+
+        # 2. Otherwise, flush once enough complete words have arrived (trailing space
+        #    guarantees we never split the last word mid-token).
+        if self._buffer.endswith((" ", "\t", "\n")):
+            words = self._buffer.strip().split()
+            if len(words) >= self._first_chunk_min_words:
+                candidate = self._buffer.strip()
+                if len(candidate) >= self._first_chunk_min_chars:
+                    self._buffer = ""
+                    self._emitted_first = True
+                    return candidate
+
+        return None
 
     def push(self, token_chunk: str) -> list[str]:
         if not token_chunk:
@@ -42,6 +82,11 @@ class SentenceBuffer:
 
         self._buffer += token_chunk
         ready: list[str] = []
+
+        if self._eager_first_chunk and not self._emitted_first:
+            first = self._try_pop_eager_first()
+            if first:
+                ready.append(first)
 
         while True:
             match = _SENTENCE_BOUNDARY_RE.search(self._buffer)
@@ -60,6 +105,7 @@ class SentenceBuffer:
                 self._buffer = self._buffer[match.end() :]
 
             if candidate:
+                self._emitted_first = True
                 ready.append(candidate)
 
         return ready
@@ -67,6 +113,8 @@ class SentenceBuffer:
     def flush(self) -> str | None:
         remaining = self._buffer.strip()
         self._buffer = ""
+        if remaining:
+            self._emitted_first = True
         return remaining or None
 
 
